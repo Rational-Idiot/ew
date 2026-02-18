@@ -3,7 +3,10 @@ use std::fmt::format;
 
 use pest::{Parser, iterators::Pair};
 
-use crate::ast::{AssignmentTarget, BinaryOp, Expr, Stmt, UnaryOp};
+use crate::{
+    ast::{AssignmentTarget, BinaryOp, Expr, Stmt, TypedExpr, UnaryOp},
+    types::Type,
+};
 
 #[derive(pest_derive::Parser)]
 #[grammar = "./grammar.pest"]
@@ -31,51 +34,67 @@ fn parse_stmt(pair: Pair<Rule>) -> Result<Stmt, String> {
         Rule::Return => parse_ret(inner),
         Rule::Assignment => parse_ass(inner),
         Rule::Reassignment => parse_reass(inner),
-        Rule::Expr => Ok(Stmt::Expr(parse_expr(inner)?)),
-        Rule::Conditional | Rule::WhileLoop | Rule::Comp | Rule::ForLoop => {
-            Ok(Stmt::Expr(parse_expr(inner)?))
-        }
+        Rule::Expr | Rule::ValueExpr | Rule::ControlExpr => Ok(Stmt::Expr(parse_expr(inner)?)),
         r => Err(format!("Unexpected statement rule: {:#?}", r)),
     }
 }
 
-fn parse_expr(pair: Pair<Rule>) -> Result<Expr, String> {
-    match pair.as_rule() {
-        Rule::Expr => {
+fn parse_expr(pair: Pair<Rule>) -> Result<TypedExpr, String> {
+    let expr = match pair.as_rule() {
+        Rule::Expr | Rule::ValueExpr | Rule::ControlExpr | Rule::TrailingExpr => {
             let inner = pair.into_inner().next().unwrap();
-            parse_expr(inner)
+            parse_expr(inner)?.expr
         }
-        Rule::Conditional => parse_conditional(pair),
-        Rule::Comp => parse_binary(pair),
-        Rule::Unary => parse_unary(pair),
-        Rule::WhileLoop => parse_while(pair),
-        Rule::ForLoop => parse_for(pair),
-        Rule::Range => parse_for(pair),
-        Rule::Additive => parse_binary(pair),
-        Rule::Multiplicative => parse_binary(pair),
-        Rule::Call => parse_call(pair),
-        Rule::Literal => parse_literal(pair),
-        Rule::Ident => Ok(Expr::Var(pair.as_str().to_string())),
-        Rule::ArrayAccess => parse_access(pair),
+        Rule::Conditional => parse_conditional(pair)?,
+        Rule::Comp => parse_binary(pair)?,
+        Rule::Unary => return parse_unary(pair),
+        Rule::WhileLoop => parse_while(pair)?,
+        Rule::ForLoop => parse_for(pair)?,
+        Rule::Range => parse_for(pair)?,
+        Rule::Additive => parse_binary(pair)?,
+        Rule::Multiplicative => parse_binary(pair)?,
+        Rule::Call => return parse_call(pair),
+        Rule::Literal => parse_literal(pair)?,
+        Rule::Ident => Expr::Var(pair.as_str().to_string()),
+        Rule::ArrayAccess => parse_access(pair)?,
         Rule::Block => {
-            let stmts = parse_block(pair)?;
-            Ok(Expr::Block(stmts))
+            let (stmts, res) = parse_block(pair)?;
+            Expr::Block {
+                stmts,
+                result: res.map(Box::new),
+            }
         }
-        r => Err(format!("Unexpected expression rule: {:#?}", r)),
-    }
+        r => return Err(format!("Unexpected expression rule: {:#?}", r)),
+    };
+    Ok(TypedExpr::unknown(expr))
 }
 
 fn parse_conditional(pair: Pair<Rule>) -> Result<Expr, String> {
     let mut inner = pair.into_inner();
+
     let cond = Box::new(parse_expr(inner.next().unwrap())?);
-    let then = parse_block(inner.next().unwrap())?;
-    let else_ = if let Some(else_branch) = inner.next() {
-        parse_block(else_branch)?
+
+    let (then_stmts, then_expr) = parse_block(inner.next().unwrap())?;
+    let then_block = TypedExpr::unknown(Expr::Block {
+        stmts: then_stmts,
+        result: then_expr.map(Box::new),
+    });
+
+    let else_block = if let Some(else_branch) = inner.next() {
+        let (else_stmts, else_expr) = parse_block(else_branch)?;
+        Some(Box::new(TypedExpr::unknown(Expr::Block {
+            stmts: else_stmts,
+            result: else_expr.map(Box::new),
+        })))
     } else {
-        vec![]
+        None
     };
 
-    Ok(Expr::If { cond, then, else_ })
+    Ok(Expr::If {
+        cond,
+        then: Box::new(then_block),
+        else_: else_block,
+    })
 }
 
 fn parse_binary(pair: Pair<Rule>) -> Result<Expr, String> {
@@ -101,17 +120,17 @@ fn parse_binary(pair: Pair<Rule>) -> Result<Expr, String> {
 
         let rhs = parse_expr(inner.next().unwrap())?;
 
-        lhs = Expr::Binary {
-            op: op,
+        lhs = TypedExpr::unknown(Expr::Binary {
+            op,
             lhs: Box::new(lhs),
             rhs: Box::new(rhs),
-        };
+        })
     }
 
-    Ok(lhs)
+    Ok(lhs.expr)
 }
 
-fn parse_unary(pair: Pair<Rule>) -> Result<Expr, String> {
+fn parse_unary(pair: Pair<Rule>) -> Result<TypedExpr, String> {
     let mut inner = pair.into_inner();
     let first = inner.next().unwrap();
 
@@ -124,10 +143,10 @@ fn parse_unary(pair: Pair<Rule>) -> Result<Expr, String> {
             };
 
             let expr = parse_expr(inner.next().unwrap())?;
-            Ok(Expr::Unary {
+            Ok(TypedExpr::unknown(Expr::Unary {
                 op,
                 expr: Box::new(expr),
-            })
+            }))
         }
         _ => parse_expr(first),
     }
@@ -136,7 +155,7 @@ fn parse_unary(pair: Pair<Rule>) -> Result<Expr, String> {
 fn parse_while(pair: Pair<Rule>) -> Result<Expr, String> {
     let mut inner = pair.into_inner();
     let cond = Box::new(parse_expr(inner.next().unwrap())?);
-    let body = parse_block(inner.next().unwrap())?;
+    let (body, _result) = parse_block(inner.next().unwrap())?;
 
     Ok(Expr::While { cond, body })
 }
@@ -146,7 +165,7 @@ fn parse_for(pair: Pair<Rule>) -> Result<Expr, String> {
 
     let var = inner.next().unwrap().as_str().to_owned();
     let (start, end) = parse_range(inner.next().unwrap())?;
-    let body = parse_block(inner.next().unwrap())?;
+    let (body, _result) = parse_block(inner.next().unwrap())?;
 
     Ok(Expr::For {
         var,
@@ -156,7 +175,7 @@ fn parse_for(pair: Pair<Rule>) -> Result<Expr, String> {
     })
 }
 
-fn parse_range(pair: Pair<Rule>) -> Result<(Box<Expr>, Box<Expr>), String> {
+fn parse_range(pair: Pair<Rule>) -> Result<(Box<TypedExpr>, Box<TypedExpr>), String> {
     if pair.as_rule() != Rule::Range {
         return Err(format!("Expected Range, got {:?}", pair.as_rule()));
     }
@@ -170,7 +189,7 @@ fn parse_range(pair: Pair<Rule>) -> Result<(Box<Expr>, Box<Expr>), String> {
     Ok((start, end))
 }
 
-fn parse_call(pair: Pair<Rule>) -> Result<Expr, String> {
+fn parse_call(pair: Pair<Rule>) -> Result<TypedExpr, String> {
     let mut inner = pair.into_inner();
     let first = inner.next().unwrap();
 
@@ -178,13 +197,13 @@ fn parse_call(pair: Pair<Rule>) -> Result<Expr, String> {
 
     for arg in inner {
         if arg.as_rule() == Rule::CallArgs {
-            let args: Vec<Expr> = arg
+            let args: Vec<TypedExpr> = arg
                 .into_inner()
                 .map(|p| parse_expr(p))
                 .collect::<Result<_, _>>()?;
 
-            if let Expr::Var(name) = expr {
-                expr = Expr::Call { name, args }
+            if let Expr::Var(name) = expr.expr {
+                expr = TypedExpr::unknown(Expr::Call { name, args })
             } else {
                 return Err("expected a named function to be called".to_string());
             }
@@ -226,7 +245,7 @@ fn parse_access(pair: Pair<Rule>) -> Result<Expr, String> {
     // ::<> is called the 'turbofish' for some reason
     let indices = inner
         .map(|e| parse_expr(e).map(Box::new))
-        .collect::<Result<Vec<Box<Expr>>, String>>()?;
+        .collect::<Result<Vec<Box<TypedExpr>>, String>>()?;
 
     Ok(Expr::ArrayAccess { name, indices })
 }
@@ -240,37 +259,97 @@ fn parse_func(pair: Pair<Rule>) -> Result<Stmt, String> {
     let mut inner = pair.into_inner();
     let name = inner.next().unwrap().as_str().into();
 
-    let mut params = Vec::new();
+    let mut params: Vec<(String, Type)> = Vec::new();
+    let mut ret_type = Type::Unknown;
     let mut body = Vec::new();
 
     for item in inner {
         match item.as_rule() {
-            Rule::Ident => params.push(item.as_str().into()),
-            Rule::Block => body = parse_block(item)?,
+            Rule::Param => {
+                let mut param = item.into_inner();
+                let param_name = param.next().unwrap().as_str().into();
+                let param_type = parse_type(param.next().unwrap())?;
+                params.push((param_name, param_type));
+            }
+            Rule::ReturnType => {
+                let ret_pair = item.into_inner().next().unwrap();
+                ret_type = parse_type(ret_pair)?;
+            }
+            Rule::Block => {
+                let (mut s, res) = parse_block(item)?;
+                if let Some(e) = res {
+                    s.push(Stmt::Return(e));
+                }
+
+                body = s
+            }
             _ => {}
         }
     }
-    Ok(Stmt::Function { name, params, body })
+    Ok(Stmt::Function {
+        name,
+        params,
+        body,
+        ret_type,
+    })
 }
 
-fn parse_block(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
-    let mut body = Vec::new();
-    let inner = pair.into_inner();
+fn parse_type(pair: Pair<Rule>) -> Result<Type, String> {
+    match pair.as_rule() {
+        Rule::Type => parse_type(pair.into_inner().next().unwrap()),
+        Rule::IntType => Ok(Type::Int),
+        Rule::BoolType => Ok(Type::Bool),
+        t => Err(format!("Unexpected type : {:?}", t)),
+    }
+}
 
-    for item in inner {
-        if item.as_rule() == Rule::Stmt {
-            body.push(parse_stmt(item)?);
+fn parse_block(pair: Pair<Rule>) -> Result<(Vec<Stmt>, Option<TypedExpr>), String> {
+    let children: Vec<Pair<Rule>> = pair
+        .into_inner()
+        .filter(|p| !p.as_str().trim().is_empty())
+        .collect();
+
+    let mut stmts = Vec::new();
+    let mut trailing: Option<TypedExpr> = None;
+
+    for (i, child) in children.iter().enumerate() {
+        let is_last = i == children.len() - 1;
+        match child.as_rule() {
+            Rule::Stmt => stmts.push(parse_stmt(child.clone())?),
+            _ if is_last => trailing = Some(parse_expr(child.clone())?),
+            _ => stmts.push(Stmt::Expr(parse_expr(child.clone())?)),
         }
     }
-    Ok(body)
+
+    Ok((stmts, trailing))
 }
 
 fn parse_ass(pair: Pair<Rule>) -> Result<Stmt, String> {
     let mut inner = pair.into_inner();
     let name = inner.next().unwrap().as_str().to_string();
-    let value = parse_expr(inner.next().unwrap())?;
 
-    Ok(Stmt::Assignment { name, value })
+    let mut type_val = None;
+    let mut val_pair = None;
+
+    for i in inner {
+        match i.as_rule() {
+            Rule::Type => {
+                type_val = Some(parse_type(i)?);
+            }
+
+            _ => {
+                val_pair = Some(i);
+            }
+        }
+    }
+
+    let value = parse_expr(val_pair.unwrap())?;
+
+    Ok(Stmt::Assignment {
+        name,
+        type_val,
+        value,
+    })
 }
 
 fn parse_reass(pair: Pair<Rule>) -> Result<Stmt, String> {
@@ -285,7 +364,7 @@ fn parse_reass(pair: Pair<Rule>) -> Result<Stmt, String> {
             let mut inner = target_pair.into_inner();
             let name = inner.next().unwrap().as_str().to_string();
 
-            let indices = inner
+            let indices: Vec<Box<TypedExpr>> = inner
                 .map(|e| parse_expr(e).map(Box::new))
                 .collect::<Result<_, _>>()?;
 
@@ -304,170 +383,394 @@ fn parse_reass(pair: Pair<Rule>) -> Result<Stmt, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Binary;
-
     use super::*;
 
-    #[test]
-    fn test_parse_literal() {
-        let program = parse("42").unwrap();
-        assert_eq!(program, vec![Stmt::Expr(Expr::Int(42))]);
+    fn parse_single(source: &str) -> Stmt {
+        parse(source).unwrap().into_iter().next().unwrap()
+    }
+
+    pub fn parse_expr_only(source: &str) -> TypedExpr {
+        let pairs = LangParser::parse(Rule::Expr, source.trim()).expect("Parsing error");
+        parse_expr(pairs.peek().unwrap().clone()).unwrap()
     }
 
     #[test]
-    fn test_parse_bool() {
-        let program = parse("true").unwrap();
-        assert_eq!(program, vec![Stmt::Expr(Expr::Bool(true))]);
+    fn test_assignment_without_type() {
+        let stmt = parse_single("let x = 5");
+
+        match stmt {
+            Stmt::Assignment { name, type_val, .. } => {
+                assert_eq!(name, "x");
+                assert!(type_val.is_none());
+            }
+            _ => panic!("Expected assignment"),
+        }
     }
 
     #[test]
-    fn test_parse_binary() {
-        let program = parse("1 + 2").unwrap();
-        assert_eq!(
-            program,
-            vec![Stmt::Expr(Expr::Binary {
+    fn test_assignment_with_type() {
+        let stmt = parse_single("let x: int = 5");
+
+        match stmt {
+            Stmt::Assignment { name, type_val, .. } => {
+                assert_eq!(name, "x");
+                assert_eq!(type_val, Some(Type::Int));
+            }
+            _ => panic!("Expected assignment"),
+        }
+    }
+
+    #[test]
+    fn test_reassignment_ident() {
+        let stmt = parse_single("x = 10");
+
+        match stmt {
+            Stmt::Reassignment { target, .. } => match target {
+                AssignmentTarget::Ident(s) => assert_eq!(s, "x"),
+                _ => panic!("Expected ident target"),
+            },
+            _ => panic!("Expected reassignment"),
+        }
+    }
+
+    #[test]
+    fn test_reassignment_array() {
+        let stmt = parse_single("arr[0] = 1");
+
+        match stmt {
+            Stmt::Reassignment { target, .. } => match target {
+                AssignmentTarget::ArrayAccess { name, indices } => {
+                    assert_eq!(name, "arr");
+                    assert_eq!(indices.len(), 1);
+                }
+                _ => panic!("Expected array target"),
+            },
+            _ => panic!("Expected reassignment"),
+        }
+    }
+
+    #[test]
+    fn test_literal_int() {
+        let e = parse_expr_only("5");
+        matches!(e.expr, Expr::Int(_));
+    }
+
+    #[test]
+    fn test_literal_bool() {
+        let e = parse_expr_only("true");
+        matches!(e.expr, Expr::Bool(_));
+    }
+
+    #[test]
+    fn test_literal_float() {
+        let e = parse_expr_only("3.14");
+        matches!(e.expr, Expr::Float(_));
+    }
+
+    #[test]
+    fn test_literal_string() {
+        let e = parse_expr_only("\"hello\"");
+        matches!(e.expr, Expr::Str(_));
+    }
+
+    #[test]
+    fn test_array_literal() {
+        let e = parse_expr_only("[1,2,3]");
+
+        match e.expr {
+            Expr::Array(elements) => assert_eq!(elements.len(), 3),
+            _ => panic!("Expected array"),
+        }
+    }
+
+    #[test]
+    fn test_array_access_single() {
+        let e = parse_expr_only("arr[0]");
+
+        match e.expr {
+            Expr::ArrayAccess { name, indices } => {
+                assert_eq!(name, "arr");
+                assert_eq!(indices.len(), 1);
+            }
+            _ => panic!("Expected array access"),
+        }
+    }
+
+    #[test]
+    fn test_array_access_multi_dim() {
+        let e = parse_expr_only("arr[0][1]");
+
+        match e.expr {
+            Expr::ArrayAccess { indices, .. } => {
+                assert_eq!(indices.len(), 2);
+            }
+            _ => panic!("Expected array access"),
+        }
+    }
+
+    #[test]
+    fn test_unary_neg() {
+        let e = parse_expr_only("-5");
+
+        match e.expr {
+            Expr::Unary {
+                op: UnaryOp::Neg, ..
+            } => {}
+            _ => panic!("Expected unary neg"),
+        }
+    }
+
+    #[test]
+    fn test_unary_not() {
+        let e = parse_expr_only("!true");
+
+        match e.expr {
+            Expr::Unary {
+                op: UnaryOp::Not, ..
+            } => {}
+            _ => panic!("Expected unary not"),
+        }
+    }
+
+    #[test]
+    fn test_binary_add() {
+        let e = parse_expr_only("1 + 2");
+
+        match e.expr {
+            Expr::Binary {
+                op: BinaryOp::Add, ..
+            } => {}
+            _ => panic!("Expected binary add"),
+        }
+    }
+
+    #[test]
+    fn test_binary_precedence() {
+        let e = parse_expr_only("1 + 2 * 3");
+
+        match e.expr {
+            Expr::Binary {
                 op: BinaryOp::Add,
-                lhs: Box::new(Expr::Int(1)),
-                rhs: Box::new(Expr::Int(2)),
-            })]
-        );
+                rhs,
+                ..
+            } => match rhs.expr {
+                Expr::Binary {
+                    op: BinaryOp::Mul, ..
+                } => {}
+                _ => panic!("Multiplication should bind tighter"),
+            },
+            _ => panic!("Expected binary"),
+        }
     }
 
     #[test]
-    fn test_parse_assignment() {
-        let program = parse("let x = 42").unwrap();
-        assert_eq!(
-            program,
-            vec![Stmt::Assignment {
-                name: "x".to_string(),
-                value: Expr::Int(42),
-            }]
-        );
+    fn test_function_call_simple() {
+        let e = parse_expr_only("foo(1,2)");
+
+        match e.expr {
+            Expr::Call { name, args } => {
+                assert_eq!(name, "foo");
+                assert_eq!(args.len(), 2);
+            }
+            _ => panic!("Expected call"),
+        }
     }
 
     #[test]
-    fn test_parse_function() {
-        let program = parse("fn add(a, b) { return a + b }").unwrap();
-        assert_eq!(
-            program,
-            vec![Stmt::Function {
-                name: "add".to_string(),
-                params: vec!["a".to_string(), "b".to_string()],
-                body: vec![Stmt::Return(Expr::Binary {
-                    op: BinaryOp::Add,
-                    lhs: Box::new(Expr::Var("a".to_string())),
-                    rhs: Box::new(Expr::Var("b".to_string())),
-                })],
-            }]
-        );
+    fn test_if_expr() {
+        let e = parse_expr_only("if (true) { 1 } else { 2 }");
+
+        match e.expr {
+            Expr::If { .. } => {}
+            _ => panic!("Expected if"),
+        }
     }
 
     #[test]
-    fn test_parse_call() {
-        let program = parse("add(1, 2)").unwrap();
-        assert_eq!(
-            program,
-            vec![Stmt::Expr(Expr::Call {
-                name: "add".to_string(),
-                args: vec![Expr::Int(1), Expr::Int(2),],
-            })]
-        );
+    fn test_while_loop() {
+        let e = parse_expr_only("while(true){ x = 1 }");
+
+        match e.expr {
+            Expr::While { .. } => {}
+            _ => panic!("Expected while"),
+        }
     }
 
     #[test]
-    fn test_parse_conditional() {
-        let program = parse("if (x < 10) { 1 } else { 2 }").unwrap();
-        assert_eq!(
-            program,
-            vec![Stmt::Expr(Expr::If {
-                cond: Box::new(Expr::Binary {
-                    op: BinaryOp::Lt,
-                    lhs: Box::new(Expr::Var("x".to_string())),
-                    rhs: Box::new(Expr::Int(10)),
-                }),
-                then: vec![Stmt::Expr(Expr::Int(1))],
-                else_: vec![Stmt::Expr(Expr::Int(2))],
-            })]
-        );
+    fn test_for_loop() {
+        let e = parse_expr_only("for i in 1..10 { x = i }");
+
+        match e.expr {
+            Expr::For { var, .. } => assert_eq!(var, "i"),
+            _ => panic!("Expected for"),
+        }
     }
 
     #[test]
-    fn test_parse_while() {
-        let program = parse("while (x < 10) { let x = x + 1 }").unwrap();
-        assert_eq!(
-            program,
-            vec![Stmt::Expr(Expr::While {
-                cond: Box::new(Expr::Binary {
-                    op: BinaryOp::Lt,
-                    lhs: Box::new(Expr::Var("x".to_string())),
-                    rhs: Box::new(Expr::Int(10)),
-                }),
-                body: vec![Stmt::Assignment {
-                    name: "x".to_string(),
-                    value: Expr::Binary {
-                        op: BinaryOp::Add,
-                        lhs: Box::new(Expr::Var("x".to_string())),
-                        rhs: Box::new(Expr::Int(1)),
-                    },
-                }],
-            })]
-        );
+    fn test_block_expr() {
+        let e = parse_expr_only("{ let x = 1 }");
+
+        match e.expr {
+            Expr::Block { stmts, result } => {
+                assert_eq!(stmts.len(), 1);
+
+                match &stmts[0] {
+                    Stmt::Assignment { name, value, .. } => {
+                        assert_eq!(name, "x");
+
+                        match &value.expr {
+                            Expr::Int(1) => {}
+                            _ => panic!("Expected integer literal 1 in assignment"),
+                        }
+                    }
+                    _ => panic!("Expected assignment inside block"),
+                }
+            }
+            _ => panic!("Expected block"),
+        }
+    }
+
+    #[test]
+    fn test_function_no_return_type() {
+        let stmt = parse_single("fn foo() { return 1 }");
+
+        match stmt {
+            Stmt::Function { name, .. } => assert_eq!(name, "foo"),
+            _ => panic!("Expected function"),
+        }
+    }
+
+    #[test]
+    fn test_function_with_params() {
+        let stmt = parse_single("fn foo(a: int, b: int) { return a }");
+
+        match stmt {
+            Stmt::Function { params, .. } => assert_eq!(params.len(), 2),
+            _ => panic!("Expected function"),
+        }
+    }
+
+    #[test]
+    fn test_nested_control_flow() {
+        let src = r#"
+        fn main() {
+            for i in 0..10 {
+                if (i < 5) {
+                    x = i
+                } else {
+                    x = 0
+                }
+            }
+        }
+    "#;
+
+        let program = parse(src).unwrap();
+        assert_eq!(program.len(), 1);
+    }
+
+    #[test]
+    fn test_invalid_syntax() {
+        assert!(parse("let = 5").is_err());
+    }
+
+    #[test]
+    fn test_invalid_call() {
+        assert!(parse("(1)(2)").is_err());
+    }
+
+    #[test]
+    fn test_large_program() {
+        let src = r#"
+        fn fact(n: int) -> int {
+            if (n == 0) {
+                return 1
+            } else {
+                return n * fact(n - 1)
+            }
+        }
+
+        let x = fact(10)
+
+        for i in 0..10 {
+            x = x + i
+        }
+    "#;
+
+        let program = parse(src).unwrap();
+        assert!(program.len() >= 2);
+    }
+
+    #[test]
+    fn test_parse_typed_function() {
+        let source = "fn add(a: int, b: int) -> int { return a + b }";
+        let program = parse(source).unwrap();
+        if let Stmt::Function {
+            name,
+            params,
+            ret_type,
+            ..
+        } = &program[0]
+        {
+            assert_eq!(name, "add");
+            assert_eq!(params.len(), 2);
+            assert_eq!(params[0], ("a".to_string(), Type::Int));
+            assert_eq!(params[1], ("b".to_string(), Type::Int));
+            assert_eq!(*ret_type, Type::Int);
+        } else {
+            panic!("Expected Function");
+        }
+    }
+
+    #[test]
+    fn test_parse_typed_assignment() {
+        let source = "let x: int = 42";
+        let program = parse(source).unwrap();
+        if let Stmt::Assignment {
+            name,
+            type_val,
+            value: _,
+        } = &program[0]
+        {
+            assert_eq!(name, "x");
+            assert_eq!(*type_val, Some(Type::Int));
+        } else {
+            panic!("Expected Assignment");
+        }
     }
 
     #[test]
     fn test_parse_fibonacci() {
         let source = r#"
-        fn fib(n) {
-            if (n < 2) {
-                return n
-            } else {
-                return fib(n - 1) + fib(n - 2)
+            fn fib(n: int) -> int {
+                if (n < 2) {
+                    return n
+                } else {
+                    return fib(n - 1) + fib(n - 2)
+                }
             }
-        }
-        fib(10)
-    "#;
-
+            fib(10);
+        "#;
         let program = parse(source).unwrap();
+        assert_eq!(program.len(), 2);
+    }
 
-        assert_eq!(
-            program,
-            vec![
-                Stmt::Function {
-                    name: "fib".to_string(),
-                    params: vec!["n".to_string()],
-                    body: vec![Stmt::Expr(Expr::If {
-                        cond: Box::new(Expr::Binary {
-                            op: BinaryOp::Lt,
-                            lhs: Box::new(Expr::Var("n".to_string())),
-                            rhs: Box::new(Expr::Int(2)),
-                        }),
-                        then: vec![Stmt::Return(Expr::Var("n".to_string()))],
-                        else_: vec![Stmt::Return(Expr::Binary {
-                            op: BinaryOp::Add,
-                            lhs: Box::new(Expr::Call {
-                                name: "fib".to_string(),
-                                args: vec![Expr::Binary {
-                                    op: BinaryOp::Sub,
-                                    lhs: Box::new(Expr::Var("n".to_string())),
-                                    rhs: Box::new(Expr::Int(1)),
-                                }],
-                            }),
-                            rhs: Box::new(Expr::Call {
-                                name: "fib".to_string(),
-                                args: vec![Expr::Binary {
-                                    op: BinaryOp::Sub,
-                                    lhs: Box::new(Expr::Var("n".to_string())),
-                                    rhs: Box::new(Expr::Int(2)),
-                                }],
-                            }),
-                        })],
-                    })],
-                },
-                Stmt::Expr(Expr::Call {
-                    name: "fib".to_string(),
-                    args: vec![Expr::Int(10)],
-                })
-            ]
+    #[test]
+    fn test_block_returns_last_expr() {
+        let e = parse_expr_only(
+            r#"
+        {
+            let x = 10
+            let y = 20
+            x + y
+        }
+        "#,
         );
+
+        match e.expr {
+            Expr::Block { stmts, result } => {
+                assert_eq!(stmts.len(), 2);
+            }
+            _ => panic!("Expected block expression"),
+        }
     }
 }

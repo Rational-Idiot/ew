@@ -3,7 +3,10 @@ use std::{
     io::{self, Write},
 };
 
-use crate::ast::{AssignmentTarget, BinaryOp, Expr, Stmt, UnaryOp};
+use crate::{
+    ast::{AssignmentTarget, BinaryOp, Expr, Stmt, UnaryOp},
+    types::Type,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Val {
@@ -14,7 +17,7 @@ pub enum Val {
     Array(Vec<Val>),
 
     Function {
-        params: Vec<String>,
+        params: Vec<(String, Type)>,
         body: Vec<Stmt>,
     },
 

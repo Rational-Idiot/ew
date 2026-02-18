@@ -8,3 +8,4 @@ clap = "4.5.54"
 pest = "2.8.5"
 pest_derive = "2.8.5"
 rustyline = "17.0.2"
+inkwell = { version = "0.8.0", features = ["llvm21-1"] }

@@ -10,6 +10,10 @@ Array = { "[" ~ (Expr ~ ("," ~ Expr)*)? ~ "]" }
 ArrayAccess = { Ident ~ ("[" ~ Expr ~ "]")+ }
 Ident = @{ !KEYWORD ~ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_") * }
 
+Type = { IntType | BoolType }
+IntType = {"int"}
+BoolType = {"bool"}
+
 Comp = {Additive ~ (CompOp ~ Additive)* }
 Additive = { Multiplicative ~ (AddOp ~ Multiplicative)* }
 Multiplicative = { Unary ~ (MulOp ~ Unary)* }
@@ -26,18 +30,25 @@ Args = _{ Expr ~ ("," ~ Expr)* }
 
 Primary = _{ ArrayAccess | Literal | Ident | "(" ~ Expr ~ ")" }
 Literal = { Bool | Float | Int |  String | Array }
-Expr = {Conditional | WhileLoop | ForLoop | Comp }
+
+ValueExpr = { Comp | Block }
+ControlExpr = { Conditional | WhileLoop | ForLoop }
+Expr = { ControlExpr | ValueExpr }
 
 Conditional = {"if" ~ "(" ~ Expr ~ ")" ~ Block ~ ("else" ~ Block)?}
-Block = { "{" ~ Stmt* ~ "}"}
 
-Stmt = { Function | SimpleStmt | Expr }
+Block = { "{" ~ Stmt* ~ TrailingExpr? ~ "}" }
+TrailingExpr = { Expr }
+Stmt = { Function | SimpleStmt | ControlExpr | (ValueExpr ~ ";") }
+
 SimpleStmt = _{ Return | Assignment | Reassignment}
 
-Function = { "fn" ~ Ident ~ "(" ~ Params? ~ ")" ~ Block }
-Params = _{ Ident ~ ("," ~ Ident)* }
+Function = { "fn" ~ Ident ~ "(" ~ Params? ~ ")" ~ ReturnType? ~ Block }
+Params = _{ Param ~ ("," ~ Param)* }
+Param = { Ident ~ ":" ~ Type }
+ReturnType = { "->" ~ Type}
 
-Assignment = { "let" ~ Ident ~ "=" ~ Expr }
+Assignment = { "let" ~ Ident ~ (":" ~ Type)? ~ "=" ~ Expr }
 Reassignment= { (ArrayAccess | Ident) ~ "=" ~ Expr }
 Return = { "return" ~ Expr }
 
