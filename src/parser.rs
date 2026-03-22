@@ -34,7 +34,7 @@ fn parse_stmt(pair: Pair<Rule>) -> Result<Stmt, String> {
         Rule::Return => parse_ret(inner),
         Rule::Assignment => parse_ass(inner),
         Rule::Reassignment => parse_reass(inner),
-        Rule::Expr | Rule::ValueExpr | Rule::ControlExpr => Ok(Stmt::Expr(parse_expr(inner)?)),
+
         r => Err(format!("Unexpected statement rule: {:#?}", r)),
     }
 }
